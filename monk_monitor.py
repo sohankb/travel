@@ -1,27 +1,18 @@
 #!/usr/bin/env python3
 """
 One-shot Monk reservation monitor.
-Fetches all 12 date × seat-category combinations and emails results to sohanb@gmail.com.
+Fetches all 12 date × seat-category combinations and sends an ntfy.sh notification.
 
 Usage:
     python3 monk_monitor.py
 
-Gmail setup (one-time):
-    1. Enable 2-Step Verification on your Google account.
-    2. Go to https://myaccount.google.com/apppasswords and create an App Password
-       for "Mail" / "Other (custom name)" → call it "monk-monitor".
-    3. Set the env var:  export GMAIL_APP_PASSWORD="xxxx xxxx xxxx xxxx"
-       (or paste it at the prompt when the script asks).
+Notification channel: https://ntfy.sh/check-monk-reservation
+Must be run from a residential/non-datacenter IP — TableCheck blocks cloud IPs.
 """
 
-import os
 import json
-import smtplib
-import getpass
 import urllib.request
 import urllib.parse
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from datetime import datetime
 
 # ── config ────────────────────────────────────────────────────────────────────
@@ -33,9 +24,8 @@ CATEGORIES  = {
     "2F Share Table": "62566a62096e37000f9ee816",
 }
 NUM_ADULTS  = 4
-TO_EMAIL    = "sohanb@gmail.com"
-FROM_EMAIL  = "sohanb@gmail.com"
-SUBJECT     = "✅ MONK MONITOR TEST"
+NTFY_URL    = "https://ntfy.sh/check-monk-reservation"
+BOOK_URL    = "https://www.tablecheck.com/en/shops/monk/reserve"
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -64,55 +54,32 @@ def fetch(date: str, cat_name: str, cat_id: str) -> str:
 
 
 def classify(raw: str) -> str:
-    lower = raw.lower()
-    if "error" in lower and raw.startswith("ERROR:"):
-        return "failure"
     try:
-        data = json.loads(raw)
-        # TableCheck typically returns {"closed": true} or an availability array
-        if isinstance(data, dict):
-            if data.get("closed") or data.get("status") == "closed":
-                return "closed"
-        if isinstance(data, list) and len(data) == 0:
-            return "closed"
-        return "available"
+        d = json.loads(raw)
+        # {"status":"closed","data":null} → closed
+        # {"status":"failure","data":null} → nothing right now (treat as not available)
+        # data is NOT null → available
+        if isinstance(d, dict) and d.get("data") is not None:
+            return "available"
+        return "not_available"
     except Exception:
-        if "closed" in lower:
-            return "closed"
-        return "failure"
+        return "error"
 
 
-def build_body(results: list[dict]) -> str:
-    lines = []
-    lines.append(f"Monk Reservation Monitor — run at {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}")
-    lines.append(f"4 adults · endpoint: {BASE_URL}")
-    lines.append("=" * 70)
-
-    for r in results:
-        lines.append(f"\n📅 {r['date']}  |  🪑 {r['cat_name']}")
-        lines.append(f"Status classification: {r['status'].upper()}")
-        lines.append("Raw response:")
-        lines.append(r["raw"])
-        lines.append("-" * 70)
-
-    # summary
-    closed    = sum(1 for r in results if r["status"] == "closed")
-    failures  = sum(1 for r in results if r["status"] == "failure")
-    available = sum(1 for r in results if r["status"] == "available")
-    lines.append(f"\nSUMMARY: {closed} closed · {failures} failure · {available} available (out of {len(results)})")
-    return "\n".join(lines)
-
-
-def send_email(body: str, password: str) -> None:
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = SUBJECT
-    msg["From"]    = FROM_EMAIL
-    msg["To"]      = TO_EMAIL
-    msg.attach(MIMEText(body, "plain", "utf-8"))
-
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(FROM_EMAIL, password)
-        server.sendmail(FROM_EMAIL, [TO_EMAIL], msg.as_string())
+def send_ntfy(title: str, priority: str, tags: str, body: str) -> None:
+    data = body.encode("utf-8")
+    req = urllib.request.Request(
+        NTFY_URL,
+        data=data,
+        headers={
+            "Title":    title,
+            "Priority": priority,
+            "Tags":     tags,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10):
+        pass
 
 
 def main():
@@ -128,18 +95,19 @@ def main():
             results.append({"date": date, "cat_name": cat_name,
                              "cat_id": cat_id, "raw": raw, "status": status})
 
-    body = build_body(results)
-    print("\n" + "=" * 70)
-    print(body)
-    print("=" * 70 + "\n")
+    available = [r for r in results if r["status"] == "available"]
 
-    password = os.environ.get("GMAIL_APP_PASSWORD") or getpass.getpass(
-        "Gmail App Password (https://myaccount.google.com/apppasswords): "
-    )
+    if available:
+        slots = "; ".join(f"{r['date']} · {r['cat_name']}" for r in available)
+        msg   = f"Open: {slots}. Book: {BOOK_URL}"
+        print(f"\nAVAILABLE — sending loud alert: {msg}")
+        send_ntfy("🍽️ MONK SLOT OPEN", "urgent", "fork_and_knife", msg)
+    else:
+        msg = "Checked 5/26–5/29 (4 ppl), all categories: no openings. Monitor is running."
+        print(f"\nNothing available — sending heartbeat.")
+        send_ntfy("Monk check — nothing yet", "min", "hourglass", msg)
 
-    print(f"Sending email to {TO_EMAIL} …")
-    send_email(body, password.strip())
-    print("Done — email sent.")
+    print("Done — notification sent.")
 
 
 if __name__ == "__main__":
